@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"os"
 	"strings"
 	"unsafe"
 
@@ -35,6 +36,16 @@ import (
 const controlsCSS = `headerbar.mygo-window-controls { background: none; border: none; box-shadow: none; }
 headerbar.mygo-window-controls.mygo-sized { min-height: 0; }`
 
+// breezeCSS keeps the buttons right on hover under KDE's Breeze theme.
+// Breeze draws a title button's glyph from an SVG of 36 px, which a rule of
+// the button scales to 18 px at its center, and, on hover, a rule of the
+// button swaps in the SVG with its circle. A rule for every button of a
+// header bar, `headerbar button:hover:not(:checked):not(:active)
+// { background: unset; }`, outranks the first, as GTK counts each :not() as
+// a class, so on hover the SVG came at 36 px from the button's corner, cut
+// off by it (#2794): the scaling is declared for hover again.
+const breezeCSS = `headerbar.mygo-window-controls button.titlebutton:hover { background-size: 18px 18px; background-position: center; background-repeat: no-repeat; }`
+
 // windowControls are the title buttons of a window with a hidden title bar.
 type windowControls struct {
 	overlay ptr    // GtkOverlay of the web view and the bars
@@ -42,17 +53,56 @@ type windowControls struct {
 	room    platform.TitleBar
 }
 
-var controlsStyled bool
+var (
+	controlsStyled bool
+	// controlsProvider holds the sheet of the controls, loaded again as the
+	// theme changes (styleControls). Main thread only.
+	controlsProvider ptr
+)
+
+// controlsSheet is the sheet of the controls under a GTK theme: under a
+// Breeze theme (Breeze, Breeze-Dark, Breeze-Light), with its repair.
+func controlsSheet(theme string) string {
+	if strings.HasPrefix(strings.ToLower(theme), "breeze") {
+		return controlsCSS + breezeCSS
+	}
+	return controlsCSS
+}
+
+// gtkTheme returns the theme GTK loads: the one GTK_THEME names, else the
+// gtk-theme-name setting's, as GTK chooses.
+func gtkTheme() string {
+	theme := os.Getenv("GTK_THEME")
+	if theme == "" {
+		var p ptr
+		gObjectGetPtr(gtkSettingsGetDefault(), cs("gtk-theme-name"), unsafe.Pointer(&p), 0)
+		return takeStr(p)
+	}
+	// GTK_THEME may end in the theme's variant, as in Adwaita:dark.
+	if i := strings.LastIndexByte(theme, ':'); i >= 0 {
+		theme = theme[:i]
+	}
+	return theme
+}
+
+// styleControls loads the controls' sheet for the theme GTK loads. It does
+// nothing before the first controls exist.
+func styleControls() {
+	if controlsProvider == 0 {
+		return
+	}
+	css := controlsSheet(gtkTheme())
+	gtkCssProviderLoadFromData(controlsProvider, cs(css), len(css), nil)
+}
 
 // newControls puts an overlay, whose bars hold the title buttons, where the
 // web view goes. It comes before the web view, whose first page is told the
 // room the buttons take.
 func (w *window) newControls() {
 	if !controlsStyled {
-		provider := gtkCssProviderNew()
-		gtkCssProviderLoadFromData(provider, cs(controlsCSS), len(controlsCSS), nil)
-		gtkStyleContextAddProviderForScreen(gtkWidgetGetScreen(w.win), provider, 600) // GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
-		gObjectUnref(provider)
+		controlsProvider = gtkCssProviderNew()
+		gtkStyleContextAddProviderForScreen(gtkWidgetGetScreen(w.win), controlsProvider, 600) // GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
+		styleControls()
 		controlsStyled = true
 	}
 	w.controls = &windowControls{overlay: gtkOverlayNew()}
